@@ -1,0 +1,5 @@
+- Keep the app focused on a modern PAES exam timer dashboard.
+- Use Next.js App Router, TypeScript, React, and TailwindCSS.
+- Persist timer state and configuration in localStorage.
+- Include a fullscreen projection mode, alert automation, and responsive dashboard layout.
+- Provide a clean README and ready-to-run commands.

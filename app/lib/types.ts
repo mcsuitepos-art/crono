@@ -35,3 +35,25 @@ export type PAESTimerPersistedState = {
   timerState: TimerState;
   alertsByTest?: Record<string, PAESAlert[]>;
 };
+
+// Legacy types for migration
+export type LegacyAlert = {
+  id: string;
+  type: AlertType;
+  minutes: number;
+  message: string;
+  enabled: boolean;
+  voice: boolean;
+  sound: boolean;
+  soundUrl?: string;
+};
+
+export type LegacyProfile = {
+  id: string;
+  alerts: LegacyAlert[];
+};
+
+export type LegacyPersistedState = {
+  profiles?: LegacyProfile[];
+  alertsByTest?: Record<string, PAESAlert[]>;
+};

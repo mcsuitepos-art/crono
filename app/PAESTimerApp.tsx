@@ -1,10 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ChangeEvent } from "react";
 import { Icon } from "@iconify/react";
 import { AlertEditor } from "./components/AlertEditor";
-import type { PAESAlert, PAESTest, TimerState } from "./lib/types";
+import type { PAESAlert, PAESTest, TimerState, LegacyPersistedState, LegacyProfile, LegacyAlert } from "./lib/types";
 import { loadPersistedState, savePersistedState } from "./lib/storage";
 
 const defaultTests: PAESTest[] = [
@@ -166,19 +165,13 @@ const defaultTimerState: TimerState = {
   endTimestamp: null,
   pausedAt: null,
   pausedRemaining: null,
-  lastTick: Date.now(),
+  lastTick: 0,
 };
 
 const formatClock = (date: Date) => {
   const hours = date.getHours();
   const minutes = date.getMinutes();
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
-};
-
-const formatMinutesLabel = (minutes: number) => {
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  return `${h}h${m ? ` ${m}m` : ""}`;
 };
 
 const formatDuration = (milliseconds: number) => {
@@ -322,31 +315,45 @@ export default function PAESTimerApp() {
   const [timerState, setTimerState] = useState<TimerState>(defaultTimerState);
   const [toast, setToast] = useState<string | null>(null);
   const [isFullScreen, setIsFullScreen] = useState(false);
-  const [autoFullScreen, setAutoFullScreen] = useState(true);
-  const [importMessage, setImportMessage] = useState<string | null>(null);
+  const [autoFullScreen] = useState(true);
   const [isTestSelectorOpen, setIsTestSelectorOpen] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [clientNow, setClientNow] = useState<number | null>(null);
+  const [isMounted, setIsMounted] = useState(false);
   const stateRef = useRef({ tests, selectedTestId, timerState });
+  const handlersRef = useRef<{
+    start?: () => void;
+    pause?: () => void;
+    resume?: () => void;
+    restart?: () => void;
+    toggleProjection?: () => void;
+  }>({});
+  const showToast = (message: string) => {
+    setToast(message);
+    setTimeout(() => setToast(null), 3000);
+  };
 
   const currentTest = useMemo(
     () => tests.find((test) => test.id === selectedTestId) ?? tests[0],
     [tests, selectedTestId],
   );
 
+  const totalDurationMs = useMemo(() => currentTest.durationMinutes * 60 * 1000, [currentTest.durationMinutes]);
+
   useEffect(() => {
     const persisted = loadPersistedState();
     if (persisted) {
-      const legacyProfiles = (persisted as any).profiles;
+      const legacyProfiles = (persisted as LegacyPersistedState).profiles;
       const alertsByTest: Record<string, PAESAlert[]> = persisted.alertsByTest ?? {};
 
       if (Array.isArray(legacyProfiles)) {
-        legacyProfiles.forEach((profile: any) => {
+        legacyProfiles.forEach((profile: LegacyProfile) => {
           if (profile?.id && Array.isArray(profile.alerts)) {
-            alertsByTest[profile.id] = profile.alerts.map((alert: any) => ({ ...alert, triggered: false }));
+            alertsByTest[profile.id] = profile.alerts.map((alert: LegacyAlert) => ({ ...alert, triggered: false }));
           }
         });
       }
 
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setTests(
         defaultTests.map((test) => ({
           ...test,
@@ -356,6 +363,9 @@ export default function PAESTimerApp() {
       setSelectedTestId(persisted.selectedId ?? defaultTests[0].id);
       setTimerState(persisted.timerState);
     }
+
+    setClientNow(Date.now());
+    setIsMounted(true);
   }, []);
 
   useEffect(() => {
@@ -377,33 +387,23 @@ export default function PAESTimerApp() {
   }, []);
 
   useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (isTestSelectorOpen && !(event.target as Element).closest('.test-selector')) {
-        setIsTestSelectorOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [isTestSelectorOpen]);
-
-  useEffect(() => {
     const handleKeydown = (event: KeyboardEvent) => {
       if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
       if (event.key === " ") {
         event.preventDefault();
         if (!timerState.isRunning) {
-          handleStart();
+          handlersRef.current.start?.();
         } else if (timerState.isPaused) {
-          handleResume();
+          handlersRef.current.resume?.();
         } else {
-          handlePause();
+          handlersRef.current.pause?.();
         }
       }
       if (event.key.toLowerCase() === "r") {
-        handleRestart();
+        handlersRef.current.restart?.();
       }
       if (event.key.toLowerCase() === "f") {
-        handleToggleProjection();
+        handlersRef.current.toggleProjection?.();
       }
     };
 
@@ -475,14 +475,13 @@ export default function PAESTimerApp() {
       });
 
       setTests(updatedTests);
+      stateRef.current = { ...stateRef.current, tests: updatedTests };
       setTimerState((prev) => ({ ...prev, lastTick: now }));
     }, 50);
 
     return () => window.clearInterval(interval);
-  }, [timerState.isRunning, timerState.isPaused]);
-
-  const totalDurationMs = currentTest.durationMinutes * 60 * 1000;
-  const now = Date.now();
+  }, [timerState.isRunning, timerState.isPaused, totalDurationMs]);
+  const now = isMounted ? timerState.lastTick || clientNow || 0 : 0;
   const remainingMs = timerState.isRunning
     ? timerState.isPaused
       ? timerState.pausedRemaining ?? 0
@@ -491,81 +490,25 @@ export default function PAESTimerApp() {
       : 0
     : totalDurationMs;
   const remainingTime = formatDuration(remainingMs);
-  const elapsedMs = timerState.isRunning
-    ? timerState.isPaused
-      ? Math.max(0, totalDurationMs - (timerState.pausedRemaining ?? totalDurationMs))
-      : timerState.startTimestamp
-      ? Math.max(0, now - timerState.startTimestamp)
-      : 0
-    : 0;
-  const progress = totalDurationMs > 0 ? Math.min(1, elapsedMs / totalDurationMs) : 0;
-  const estimatedEnd = timerState.isPaused
+  const estimatedEnd = !isMounted
+    ? "--:--"
+    : timerState.isPaused
     ? "Pausado"
     : timerState.isRunning && timerState.endTimestamp
     ? formatClock(new Date(timerState.endTimestamp))
-    : formatClock(new Date(now + totalDurationMs));
+    : formatClock(new Date(((clientNow ?? timerState.lastTick) || 0) + totalDurationMs));
 
-  const activeAlert = toast;
   const isFullscreenTimerView = isFullScreen && timerState.isRunning;
-
-  const buildExport = () => {
-    const alertsByTest = tests.reduce<Record<string, PAESAlert[]>>((acc, test) => {
-      acc[test.id] = test.alerts;
-      return acc;
-    }, {});
-
-    const payload = JSON.stringify({ selectedId: selectedTestId, timerState, alertsByTest }, null, 2);
-    const blob = new Blob([payload], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = "paes-timer-config.json";
-    anchor.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleImport = async (file: File) => {
-    try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as {
-        selectedId?: string;
-        timerState?: TimerState;
-        alertsByTest?: Record<string, PAESAlert[]>;
-        profiles?: any[];
-      };
-
-      const alertsByTest = parsed.alertsByTest ?? {};
-      if (Array.isArray(parsed.profiles)) {
-        parsed.profiles.forEach((profile) => {
-          if (profile?.id && Array.isArray(profile.alerts)) {
-            alertsByTest[profile.id] = profile.alerts.map((alert: any) => ({ ...alert, triggered: false }));
-          }
-        });
-      }
-
-      setTests(
-        defaultTests.map((test) => ({
-          ...test,
-          alerts: alertsByTest[test.id] ?? test.alerts,
-        })),
-      );
-      setSelectedTestId(parsed.selectedId ?? defaultTests[0].id);
-      setTimerState({ ...defaultTimerState, ...parsed.timerState, lastTick: Date.now() });
-      setImportMessage("Importación completada");
-    } catch (error) {
-      setImportMessage("No se pudo importar el archivo. Verifique el formato.");
-    }
-  };
 
   const handleTestSound = () => {
     void prepareAlertAudio();
     void playAlertSound();
-    setToast("Prueba de sonido activada");
+    showToast("Prueba de sonido activada");
   };
 
   const handleTestVoice = () => {
     speakMessage("Alerta de prueba");
-    setToast("Prueba de voz activada");
+    showToast("Prueba de voz activada");
   };
 
   const handleStart = () => {
@@ -583,7 +526,7 @@ export default function PAESTimerApp() {
       pausedRemaining: null,
       lastTick: now,
     });
-    setToast("Ensayo iniciado");
+    showToast("Ensayo iniciado");
 
     if (autoFullScreen && document.documentElement.requestFullscreen) {
       document.documentElement.requestFullscreen().catch(() => undefined);
@@ -647,6 +590,16 @@ export default function PAESTimerApp() {
     }
   };
 
+  useEffect(() => {
+    handlersRef.current = {
+      start: handleStart,
+      pause: handlePause,
+      resume: handleResume,
+      restart: handleRestart,
+      toggleProjection: handleToggleProjection,
+    };
+  });
+
   const updateCurrentTest = (patch: Partial<PAESTest>) => {
     setTests((prev) => prev.map((test) => (test.id === currentTest.id ? { ...test, ...patch } : test)));
   };
@@ -655,27 +608,21 @@ export default function PAESTimerApp() {
     setTests((prev) => prev.map((test) => (test.id === currentTest.id ? { ...test, alerts } : test)));
   };
 
-  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (file) handleImport(file);
-    event.target.value = "";
-  };
-
   return (
     <div className="flex min-h-screen flex-col bg-slate-950 text-slate-100">
-      <header className={isFullscreenTimerView ? "hidden" : "border-b border-white/10 bg-slate-950/90 px-6 py-3.5 backdrop-blur-xl sm:px-8"}>
+      <header className={isFullscreenTimerView ? "hidden" : "border-b border-white/10 bg-slate-950/90 px-3 py-3.5 backdrop-blur-xl sm:px-6 md:px-8"}>
         <div className="mx-auto flex max-w-7xl items-center gap-3">
           <Icon icon="mdi:clock-outline" className="h-6 w-6 text-cyan-300" />
           <h1 className="text-left text-2xl font-black uppercase tracking-[0.32em] leading-none text-transparent bg-gradient-to-r from-cyan-300 via-slate-100 to-violet-300 bg-clip-text drop-shadow-[0_10px_30px_rgba(56,189,248,0.16)] sm:text-3xl">
-            CRONÓMETRO PAES
+            PAES TIMER
           </h1>
         </div>
       </header>
 
-      <main className={isFullscreenTimerView ? "flex min-h-screen items-center justify-center overflow-hidden bg-slate-950 p-4" : "mx-auto flex w-full max-w-7xl flex-1 flex-col gap-8 p-6 sm:p-8"}>
-        <div className={isFullscreenTimerView ? "w-full max-w-4xl" : "grid gap-6 xl:grid-cols-[minmax(320px,420px)_1fr]"}>
-          <section className={isFullscreenTimerView ? "hidden" : "rounded-[2rem] border border-white/10 bg-slate-900/85 p-6 shadow-2xl shadow-black/20"}>
-            <div className="flex flex-col gap-4">
+      <main className={isFullscreenTimerView ? "flex min-h-screen w-full items-center justify-center overflow-hidden bg-slate-950 p-3" : "mx-auto flex w-full max-w-7xl flex-1 flex-col gap-3 px-2 py-2 sm:gap-6 sm:px-4 sm:py-4 md:p-6 lg:p-8"}>
+        <div className={isFullscreenTimerView ? "w-full max-w-4xl" : "grid w-full gap-6 xl:grid-cols-[minmax(320px,420px)_1fr]"}>
+          <section className={isFullscreenTimerView ? "hidden" : "w-full rounded-2xl border border-white/10 bg-slate-900/85 p-4 shadow-2xl shadow-black/20 sm:p-6 sm:rounded-[2rem]"}>
+            <div className="flex w-full flex-col gap-4">
               <div>
                 <p className="text-sm font-medium uppercase tracking-[0.3em] text-cyan-300/80">Prueba</p>
                 <h2 className="mt-3 text-xl font-semibold text-white">{currentTest.name}</h2>
@@ -737,9 +684,9 @@ export default function PAESTimerApp() {
             </div>
           </section>
 
-          <section className={isFullscreenTimerView ? "rounded-[2rem] border border-white/10 bg-slate-900/95 p-6 shadow-2xl shadow-black/40" : "rounded-[2rem] border border-white/10 bg-slate-900/85 p-6 shadow-2xl shadow-black/20"}>
-            <div className="grid gap-6">
-              <div className="space-y-3">
+          <section className={isFullscreenTimerView ? "w-full rounded-2xl border border-white/10 bg-slate-900/95 p-4 shadow-2xl shadow-black/40 sm:p-6 sm:rounded-[2rem]" : "w-full rounded-2xl border border-white/10 bg-slate-900/85 p-4 shadow-2xl shadow-black/20 sm:p-6 sm:rounded-[2rem]"}>
+            <div className="grid w-full gap-6">
+              <div className="space-y-3 w-full">
                 <div className="flex items-center justify-between gap-4">
                   <div>
                     <p className="text-sm uppercase tracking-[0.24em] text-slate-400">Control principal</p>
@@ -750,83 +697,68 @@ export default function PAESTimerApp() {
                   </span>
                 </div>
 
-                <div className="flex flex-col rounded-[2rem] bg-slate-950/95 px-8 pt-5 pb-4 shadow-inner shadow-black/20">
-                  <p className="text-sm uppercase tracking-[0.3em] text-slate-500 text-center">Tiempo restante</p>
-                  <div className="mt-16 mb-16 flex flex-col items-center justify-center">
-                    <div className="flex items-end justify-center gap-0">
-                      <span className="min-w-[3ch] text-center text-6xl font-['Orbitron'] font-semibold tracking-tight text-white tabular-nums sm:text-7xl">
+                <div className="flex w-full flex-col rounded-xl bg-slate-950/95 px-2 pt-5 pb-4 shadow-inner shadow-black/20 sm:px-8 sm:rounded-2xl">
+                  <p className="text-xs uppercase tracking-[0.3em] text-slate-500 text-center sm:text-sm">Tiempo restante</p>
+                  <div className="mt-4 mb-4 flex w-full flex-col items-center justify-center sm:mt-16 sm:mb-16">
+                    <div className="flex w-full items-end justify-center gap-0 overflow-x-auto px-1">
+                      <span className="flex-none w-[2.5ch] text-center text-3xl font-['Orbitron'] font-semibold tracking-tight text-white tabular-nums sm:text-5xl md:text-6xl lg:text-7xl">
                         {remainingTime.hours}
                       </span>
-                      <span className="text-6xl font-['Orbitron'] font-semibold text-white sm:text-7xl tracking-[-0.15em]">:</span>
-                      <span className="min-w-[3ch] text-center text-6xl font-['Orbitron'] font-semibold tracking-tight text-white tabular-nums sm:text-7xl">
+                      <span className="text-3xl font-['Orbitron'] font-semibold text-white sm:text-5xl md:text-6xl lg:text-7xl tracking-[-0.15em]">:</span>
+                      <span className="flex-none w-[2.5ch] text-center text-3xl font-['Orbitron'] font-semibold tracking-tight text-white tabular-nums sm:text-5xl md:text-6xl lg:text-7xl">
                         {remainingTime.minutes}
                       </span>
-                      <span className="text-6xl font-['Orbitron'] font-semibold text-white sm:text-7xl tracking-[-0.15em]">:</span>
-                      <span className="min-w-[3ch] text-center text-6xl font-['Orbitron'] font-semibold tracking-tight text-white tabular-nums sm:text-7xl">
+                      <span className="text-3xl font-['Orbitron'] font-semibold text-white sm:text-5xl md:text-6xl lg:text-7xl tracking-[-0.15em]">:</span>
+                      <span className="flex-none w-[2.5ch] text-center text-3xl font-['Orbitron'] font-semibold tracking-tight text-white tabular-nums sm:text-5xl md:text-6xl lg:text-7xl">
                         {remainingTime.seconds}
                       </span>
-                      <span className="text-4xl font-['Orbitron'] font-semibold text-slate-400 sm:text-5xl tracking-[-0.15em]">.</span>
-                      <span className="min-w-[4ch] text-center text-4xl font-['Orbitron'] font-semibold tracking-tight text-slate-400 tabular-nums sm:text-5xl">
+                      <span className="text-2xl font-['Orbitron'] font-semibold text-slate-400 sm:text-4xl md:text-5xl lg:text-5xl tracking-[-0.15em]">.</span>
+                      <span className="min-w-[3ch] max-w-[3ch] shrink-0 text-center text-2xl font-['Orbitron'] font-semibold tracking-tight text-slate-400 tabular-nums sm:text-4xl md:text-5xl lg:text-5xl">
                         {remainingTime.ms}
                       </span>
                     </div>
                   </div>
                   <div className="mt-auto flex justify-center">
-                    <p className="inline-flex items-center rounded-full bg-slate-800/50 px-4 py-1 text-sm font-medium text-slate-300 border border-slate-700/50">
+                    <p className="inline-flex items-center rounded-full bg-slate-800/50 px-3 py-1 text-xs font-medium text-slate-300 border border-slate-700/50 sm:px-4 sm:text-sm">
                       Finaliza a las {estimatedEnd}
                     </p>
                   </div>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-3">
+              <div className="flex w-full flex-wrap items-center gap-3">
                 <button
                   type="button"
                   onClick={!timerState.isRunning ? handleStart : (timerState.isPaused ? handleResume : handlePause)}
-                  className="w-12 h-12 rounded-lg bg-cyan-500 flex items-center justify-center text-white transition hover:bg-cyan-400"
+                  className="w-10 h-10 sm:w-12 sm:h-12 rounded-lg bg-cyan-500 flex items-center justify-center text-white transition hover:bg-cyan-400"
                   title={!timerState.isRunning ? "Iniciar ensayo" : (timerState.isPaused ? "Reanudar" : "Pausar")}
                 >
-                  <Icon icon={!timerState.isRunning ? "mdi:play" : (timerState.isPaused ? "mdi:play" : "mdi:pause")} width="24" height="24" />
+                  <Icon icon={!timerState.isRunning ? "mdi:play" : (timerState.isPaused ? "mdi:play" : "mdi:pause")} width="20" height="20" className="sm:w-[24px] sm:h-[24px]" />
                 </button>
                 <button
                   type="button"
                   onClick={handleRestart}
-                  className="w-12 h-12 rounded-lg bg-indigo-500 flex items-center justify-center text-white transition hover:bg-indigo-400"
+                  className="w-10 h-10 sm:w-12 sm:h-12 rounded-lg bg-indigo-500 flex items-center justify-center text-white transition hover:bg-indigo-400"
                   title="Reiniciar ensayo"
                 >
-                  <Icon icon="mdi:refresh" width="24" height="24" />
+                  <Icon icon="mdi:refresh" width="20" height="20" className="sm:w-[24px] sm:h-[24px]" />
                 </button>
                 <button
                   type="button"
                   onClick={handleStop}
-                  className="w-12 h-12 rounded-lg bg-rose-500 flex items-center justify-center text-white transition hover:bg-rose-400"
+                  className="w-10 h-10 sm:w-12 sm:h-12 rounded-lg bg-rose-500 flex items-center justify-center text-white transition hover:bg-rose-400"
                   title="Finalizar ensayo"
                 >
-                  <Icon icon="mdi:stop" width="24" height="24" />
-                </button>
-                <span className="text-slate-500">|</span>
-                <button
-                  type="button"
-                  onClick={handleToggleProjection}
-                  className="w-12 h-12 rounded-lg bg-slate-800 flex items-center justify-center text-white transition hover:bg-slate-700"
-                  title="Pantalla completa"
-                >
-                  <Icon icon="mdi:fullscreen" width="20" height="20" />
+                  <Icon icon="mdi:stop" width="20" height="20" className="sm:w-[24px] sm:h-[24px]" />
                 </button>
                 <div className="flex-1"></div>
                 <button
                   type="button"
-                  onClick={handleTestSound}
-                  className="rounded-lg bg-slate-800 px-3 py-2 text-xs font-semibold text-white transition hover:bg-slate-700"
+                  onClick={handleToggleProjection}
+                  className="w-10 h-10 sm:w-12 sm:h-12 rounded-lg bg-slate-800 flex items-center justify-center text-white transition hover:bg-slate-700"
+                  title="Pantalla completa"
                 >
-                  Probar sonido
-                </button>
-                <button
-                  type="button"
-                  onClick={handleTestVoice}
-                  className="rounded-lg bg-slate-800 px-3 py-2 text-xs font-semibold text-white transition hover:bg-slate-700"
-                >
-                  Probar voz
+                  <Icon icon="mdi:fullscreen" width="18" height="18" className="sm:w-[20px] sm:h-[20px]" />
                 </button>
               </div>
 
@@ -834,15 +766,14 @@ export default function PAESTimerApp() {
           </section>
         </div>
 
-        <div className={isFullscreenTimerView ? "hidden" : "grid gap-6"}>
-          <div className="space-y-6">
-            <AlertEditor alerts={currentTest.alerts} onUpdateAlerts={updateAlerts} />
+        <div className={isFullscreenTimerView ? "hidden" : "grid gap-4 sm:gap-6"}>
+          <div className="space-y-4 sm:space-y-6">
+            <AlertEditor alerts={currentTest.alerts} onUpdateAlerts={updateAlerts} onTestSound={handleTestSound} onTestVoice={handleTestVoice} />
           </div>
 
         </div>
 
-        <div className={isFullscreenTimerView ? "hidden" : "rounded-[2rem] border border-white/10 bg-slate-900/85 px-6 py-5 text-sm text-slate-300 shadow-2xl shadow-black/20"}>
-          {importMessage ? <p className="text-sm text-emerald-300">{importMessage}</p> : null}
+        <div className={isFullscreenTimerView ? "hidden" : "w-full rounded-2xl border border-white/10 bg-slate-900/85 px-3 py-5 text-xs text-slate-300 shadow-2xl shadow-black/20 sm:px-6 sm:text-sm sm:rounded-[2rem]"}>
           <p className="mt-1">
             Los datos se guardan automáticamente en localStorage. Si recargas, el temporizador y las alertas continúan activas.
           </p>
@@ -851,6 +782,12 @@ export default function PAESTimerApp() {
           </p>
         </div>
       </main>
+
+      {toast && (
+        <div className="fixed bottom-4 right-4 z-50 rounded-lg bg-slate-800 px-4 py-2 text-white shadow-lg border border-slate-700">
+          {toast}
+        </div>
+      )}
     </div>
   );
 }
